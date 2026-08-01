@@ -1,0 +1,26 @@
+node_modules
+dist
+dist-ssr
+*.local
+
+# env / secrets
+.env
+.env.*
+!.env.example
+.DS_Store
+.vscode
+.idea
+
+# build artifacts
+vite.config.js
+vite.config.d.ts
+*.tsbuildinfo
+
+# server build output
+dist-server
+
+# server runtime files
+server/uploads/*
+!server/uploads/.gitkeep
+logs
+*.log

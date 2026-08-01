@@ -1,0 +1,25 @@
+// TypeScript config for the production Express server. Compiles server/**/*.ts
+// to native ESM in dist-server/ (Node 22 runs it directly, no bundler needed).
+// The emitted files import each other with explicit `.js` extensions
+// (NodeNext), so source files follow the same convention.
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist-server",
+    "rootDir": "server",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "sourceMap": true,
+    "declaration": false,
+    "noEmitOnError": true,
+    "types": ["node"]
+  },
+  "include": ["server/**/*.ts"],
+  "exclude": ["node_modules", "dist", "dist-server", "server/uploads"]
+}

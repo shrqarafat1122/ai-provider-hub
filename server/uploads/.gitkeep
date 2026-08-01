@@ -1,0 +1,2 @@
+# Uploaded files are stored here at runtime. This file keeps the directory in
+# git; actual uploads are gitignored (see .gitignore).

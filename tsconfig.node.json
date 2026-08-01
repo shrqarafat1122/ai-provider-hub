@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "strict": true,
+    // Composite projects must emit, but we only want type-checking — send the
+    // generated .js/.d.ts to a throwaway dir so they never pollute the repo.
+    "outDir": "./node_modules/.cache/tsnode",
+    "emitDeclarationOnly": true
+  },
+  "include": ["vite.config.ts", "server/**/*.ts"]
+}
