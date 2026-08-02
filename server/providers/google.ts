@@ -91,6 +91,11 @@ export async function handleGoogleChatCompletion(
   if (openaiBody.top_p !== undefined) {
     generationConfig.topP = openaiBody.top_p;
   }
+  if (openaiBody.stop_sequences && Array.isArray(openaiBody.stop_sequences)) {
+    generationConfig.stopSequences = openaiBody.stop_sequences;
+  } else if (openaiBody.stop && Array.isArray(openaiBody.stop)) {
+    generationConfig.stopSequences = openaiBody.stop;
+  }
 
   if (Object.keys(generationConfig).length > 0) {
     googleBody.generationConfig = generationConfig;
@@ -190,8 +195,9 @@ export function streamGoogleResponse(upstream: Response): CoreResponse {
   const decoder = new TextDecoder();
 
   (async () => {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const reader = upstream.body?.getReader();
+      reader = upstream.body?.getReader();
       if (!reader) {
         await writer.close();
         return;
@@ -199,6 +205,7 @@ export function streamGoogleResponse(upstream: Response): CoreResponse {
 
       let buffer = "";
       const chatId = `chatcmpl-${Date.now()}`;
+      let finished = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -207,120 +214,119 @@ export function streamGoogleResponse(upstream: Response): CoreResponse {
         buffer += decoder.decode(value, { stream: true });
 
         // Google streams JSON array: [{"candidates":[...]},{"candidates":[...]}]
-        // Try to parse complete JSON objects from buffer
-        let startIdx = 0;
-        while (startIdx < buffer.length) {
-          // Find the start of a JSON object
-          const objStart = buffer.indexOf("{", startIdx);
-          if (objStart === -1) break;
+        // Parse complete JSON objects from buffer (string-aware so braces
+        // inside text values are not miscounted).
+        const { objects, rest } = extractJSONObjects(buffer);
+        buffer = rest;
 
-          // Find the matching closing brace
-          let braceCount = 0;
-          let objEnd = -1;
-          for (let i = objStart; i < buffer.length; i++) {
-            if (buffer[i] === "{") braceCount++;
-            if (buffer[i] === "}") {
-              braceCount--;
-              if (braceCount === 0) {
-                objEnd = i + 1;
-                break;
-              }
-            }
+        for (const chunkStr of objects) {
+          let googleChunk: any;
+          try {
+            googleChunk = JSON.parse(chunkStr);
+          } catch (e) {
+            // Skip malformed JSON
+            continue;
           }
+          const candidate = googleChunk.candidates?.[0];
 
-          // If we found a complete object, parse it
-          if (objEnd !== -1) {
-            const chunk = buffer.substring(objStart, objEnd);
-            try {
-              const googleChunk = JSON.parse(chunk);
-              const candidate = googleChunk.candidates?.[0];
+          if (candidate) {
+            const parts = candidate?.content?.parts || [];
+            const text = parts.map((p: any) => p.text || "").join("");
 
-              if (candidate) {
-                const parts = candidate?.content?.parts || [];
-                const text = parts.map((p: any) => p.text || "").join("");
+            // Send text delta if there's content
+            if (text) {
+              const openaiChunk = {
+                id: chatId,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                model: googleChunk.modelVersion || "gemini-pro",
+                choices: [
+                  {
+                    index: 0,
+                    delta: { content: text },
+                    finish_reason: null,
+                  },
+                ],
+              };
 
-                // Send text delta if there's content
-                if (text) {
-                  const openaiChunk = {
-                    id: chatId,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model: "gemini-pro",
-                    choices: [
-                      {
-                        index: 0,
-                        delta: { content: text },
-                        finish_reason: null,
-                      },
-                    ],
-                  };
-
-                  await writer.write(
-                    encoder.encode(
-                      `data: ${JSON.stringify(openaiChunk)}\n\n`
-                    )
-                  );
-                }
-
-                // Send finish reason if present
-                if (candidate?.finishReason) {
-                  const finalChunk = {
-                    id: chatId,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model: "gemini-pro",
-                    choices: [
-                      {
-                        index: 0,
-                        delta: {},
-                        finish_reason: "stop",
-                      },
-                    ],
-                  };
-                  await writer.write(
-                    encoder.encode(
-                      `data: ${JSON.stringify(finalChunk)}\n\n`
-                    )
-                  );
-                }
-
-                // Add usage info if present
-                if (googleChunk.usageMetadata) {
-                  const usageChunk = {
-                    id: chatId,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model: "gemini-pro",
-                    choices: [],
-                    usage: {
-                      prompt_tokens:
-                        googleChunk.usageMetadata.promptTokenCount || 0,
-                      completion_tokens:
-                        googleChunk.usageMetadata.candidatesTokenCount || 0,
-                      total_tokens:
-                        googleChunk.usageMetadata.totalTokenCount || 0,
-                    },
-                  };
-                  await writer.write(
-                    encoder.encode(
-                      `data: ${JSON.stringify(usageChunk)}\n\n`
-                    )
-                  );
-                }
-              }
-            } catch (e) {
-              // Skip malformed JSON
+              await writer.write(
+                encoder.encode(`data: ${JSON.stringify(openaiChunk)}\n\n`)
+              );
             }
 
-            startIdx = objEnd;
-          } else {
-            // Incomplete object, keep in buffer
-            break;
+            // Send finish reason if present (Google only sets it on the final
+            // chunk). The text and the finish chunk may share one chunk.
+            if (candidate?.finishReason && !finished) {
+              finished = true;
+              const finalChunk = {
+                id: chatId,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                model: googleChunk.modelVersion || "gemini-pro",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {},
+                    finish_reason:
+                      String(candidate.finishReason).toLowerCase() ===
+                      "max_tokens"
+                        ? "length"
+                        : "stop",
+                  },
+                ],
+              };
+              await writer.write(
+                encoder.encode(`data: ${JSON.stringify(finalChunk)}\n\n`)
+              );
+            }
+
+            // Add usage info if present
+            if (googleChunk.usageMetadata) {
+              const usageChunk = {
+                id: chatId,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                model: googleChunk.modelVersion || "gemini-pro",
+                choices: [],
+                usage: {
+                  prompt_tokens:
+                    googleChunk.usageMetadata.promptTokenCount || 0,
+                  completion_tokens:
+                    googleChunk.usageMetadata.candidatesTokenCount || 0,
+                  total_tokens:
+                    googleChunk.usageMetadata.totalTokenCount || 0,
+                },
+              };
+              await writer.write(
+                encoder.encode(`data: ${JSON.stringify(usageChunk)}\n\n`)
+              );
+            }
           }
         }
+      }
 
-        // Keep the unparsed part in buffer
-        buffer = buffer.substring(startIdx);
+      // Flush any remaining partial JSON in the buffer.
+      const { objects, rest } = extractJSONObjects(buffer);
+      for (const chunkStr of objects) {
+        let googleChunk: any;
+        try {
+          googleChunk = JSON.parse(chunkStr);
+        } catch {
+          continue;
+        }
+        const candidate = googleChunk.candidates?.[0];
+        const parts = candidate?.content?.parts || [];
+        const text = parts.map((p: any) => p.text || "").join("");
+        if (text) {
+          const openaiChunk = {
+            id: chatId,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: googleChunk.modelVersion || "gemini-pro",
+            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+          };
+          await writer.write(encoder.encode(`data: ${JSON.stringify(openaiChunk)}\n\n`));
+        }
       }
 
       // Send final [DONE] message
@@ -328,6 +334,11 @@ export function streamGoogleResponse(upstream: Response): CoreResponse {
       await writer.close();
     } catch (err) {
       console.error("Stream error:", err);
+      try {
+        await reader?.cancel();
+      } catch {
+        // Reader already closed
+      }
       try {
         await writer.abort(err);
       } catch (abortErr) {
@@ -340,9 +351,47 @@ export function streamGoogleResponse(upstream: Response): CoreResponse {
     status: 200,
     headers: {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     },
     streamBody: readable,
   };
+}
+
+/** Split a Google stream buffer into complete JSON objects, string-aware so
+ *  braces inside string values are not miscounted. */
+function extractJSONObjects(buffer: string): { objects: string[]; rest: string } {
+  const objects: string[] = [];
+  let idx = 0;
+  while (idx < buffer.length) {
+    const start = buffer.indexOf("{", idx);
+    if (start < 0) break;
+    let braceCount = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < buffer.length; i++) {
+      const c = buffer[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') {
+        inString = true;
+      } else if (c === "{") {
+        braceCount++;
+      } else if (c === "}") {
+        braceCount--;
+        if (braceCount === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    objects.push(buffer.slice(start, end));
+    idx = end;
+  }
+  return { objects, rest: buffer.slice(idx) };
 }

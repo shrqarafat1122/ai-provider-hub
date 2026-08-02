@@ -38,6 +38,15 @@ const HOP_BY_HOP = new Set([
   "proxy-authenticate",
 ]);
 
+// Temporary debug logging for streaming debugging. Enable with GATEWAY_DEBUG=1.
+// Logs the full request → upstream → first token → chunks → close lifecycle.
+const DEBUG = process.env.GATEWAY_DEBUG === "1";
+function debug(...args: unknown[]): void {
+  if (!DEBUG) return;
+  // eslint-disable-next-line no-console
+  console.log("[gateway]", ...args);
+}
+
 // Status codes worth retrying with the next key. 401/403 → this key is bad;
 // 429 → this key is rate-limited; 5xx → upstream hiccup, another key/region
 // may succeed.
@@ -135,6 +144,12 @@ export async function handleGateway(
   // and response so combos "just work" regardless of provider format.
 
   const wantsStream = body.stream === true;
+  const startedAt = Date.now();
+  debug(
+    `incoming ${req.method} /${path} model=${JSON.stringify(
+      requestedModel
+    )} stream=${wantsStream}`
+  );
 
   // Flatten the ordered attempts (combo members, or a single model) into a
   // flat list of concrete (provider, modelId, cred) tries. Combo priority is
@@ -207,11 +222,15 @@ export async function handleGateway(
 
     let upstream: Response;
     try {
+      debug(
+        `outgoing provider=${provider.key} model=${modelId} endpoint=${actualEndpoint} attempt=${i + 1}/${tries.length} stream=${wantsStream}`
+      );
       upstream = await fetch(targetURL, {
         method: "POST",
         headers,
         body: upstreamBody,
       });
+      debug(`upstream status=${upstream.status} after ${Date.now() - startedAt}ms`);
     } catch (err) {
       lastStatus = 502;
       lastText = err instanceof Error ? err.message : "Upstream fetch failed.";
@@ -221,11 +240,13 @@ export async function handleGateway(
     if (shouldFallback(upstream.status) && i < tries.length - 1) {
       lastStatus = upstream.status;
       lastText = await safeText(upstream);
+      debug(`fallback on status=${upstream.status}: ${lastText}`);
       continue; // try next attempt
     }
 
     // Success (or final attempt) → relay this response to the caller.
     void recordUsage(uid, provider.id, modelId, nowMs).catch(() => {});
+    debug(`completed after ${Date.now() - startedAt}ms (status ${upstream.status})`);
 
     if (needsTranslation && isGoogleProvider) {
       return await translateGoogleResponseToAnthropic(
@@ -282,45 +303,112 @@ function buildUpstreamHeaders(
 // ── Format translation: Anthropic Messages ↔ OpenAI chat/completions ────────
 // When Claude Desktop calls /v1/messages but the combo member uses an
 // OpenAI-format provider (Google, OpenAI, NVIDIA, etc.), we convert on the fly.
+//
+// IMPORTANT: the two stream translators below are PUSH-based. They use a
+// TransformStream and actively read the upstream in a background loop. The
+// previous pull-based ReadableStream implementation dead-locked: whenever an
+// upstream chunk produced zero output chunks (e.g. a finish-reason-only chunk
+// or the `data: [DONE]` event), pull() resolved with an empty queue and the
+// stream machinery never invoked pull() again — the pending consumer read
+// promise never resolved, the response never finished, and Claude Desktop spun
+// its timer forever. This is the root cause of the hanging/partial streams.
 
-function anthropicToOpenAI(
+function extractSystemText(sys: unknown): string {
+  if (typeof sys === "string") return sys;
+  if (Array.isArray(sys)) {
+    return (sys as Array<{ text?: string }>)
+      .map((b) => b.text ?? "")
+      .join("\n");
+  }
+  return "";
+}
+
+export function anthropicToOpenAI(
   body: Record<string, unknown>,
   modelId: string
 ): Record<string, unknown> {
-  const messages: Array<{ role: string; content: string | unknown[] }> = [];
+  const messages: Array<Record<string, unknown>> = [];
 
   // Anthropic puts system text in a top-level `system` field.
-  const sys = body.system;
-  if (sys) {
-    const sysText =
-      typeof sys === "string"
-        ? sys
-        : Array.isArray(sys)
-        ? (sys as Array<{ text?: string }>).map((b) => b.text ?? "").join("\n")
-        : "";
-    if (sysText) messages.push({ role: "system", content: sysText });
-  }
+  const sysText = extractSystemText(body.system);
+  if (sysText) messages.push({ role: "system", content: sysText });
 
-  // Convert messages.
+  // Convert messages. Every content block type is preserved so the upstream
+  // model sees the full conversation (fixes truncated / "Hello!" responses).
   const inMsgs = (body.messages ?? []) as Array<{
     role: string;
-    content: string | Array<{ type: string; text?: string; source?: unknown }>;
+    content?: string | Array<Record<string, unknown>>;
   }>;
 
   for (const msg of inMsgs) {
-    const role = msg.role === "assistant" ? "assistant" : "user";
-    let content: string;
-    if (typeof msg.content === "string") {
-      content = msg.content;
-    } else if (Array.isArray(msg.content)) {
-      content = msg.content
-        .filter((b) => b.type === "text")
-        .map((b) => b.text ?? "")
-        .join("\n");
+    if (msg.role === "assistant") {
+      const blocks = Array.isArray(msg.content) ? msg.content : null;
+      let text = "";
+      const toolCalls: Array<Record<string, unknown>> = [];
+      if (blocks) {
+        for (const b of blocks) {
+          if (b.type === "text") text += String(b.text ?? "");
+          else if (b.type === "tool_use") {
+            toolCalls.push({
+              id: String(b.id ?? ""),
+              type: "function",
+              function: {
+                name: String(b.name ?? ""),
+                arguments: JSON.stringify(b.input ?? {}),
+              },
+            });
+          }
+        }
+      } else {
+        text = String(msg.content ?? "");
+      }
+      const out: Record<string, unknown> = { role: "assistant", content: text };
+      if (toolCalls.length) out.tool_calls = toolCalls;
+      messages.push(out);
     } else {
-      content = String(msg.content ?? "");
+      // user (or any other role)
+      const blocks = Array.isArray(msg.content) ? msg.content : null;
+      if (!blocks) {
+        messages.push({ role: "user", content: String(msg.content ?? "") });
+        continue;
+      }
+      const parts: Array<Record<string, unknown>> = [];
+      for (const b of blocks) {
+        if (b.type === "text") {
+          if (b.text) parts.push({ type: "text", text: String(b.text) });
+        } else if (b.type === "image") {
+          const src = (b.source ?? {}) as {
+            type?: string;
+            media_type?: string;
+            data?: string;
+            url?: string;
+          };
+          if (src.type === "base64" && src.data) {
+            parts.push({
+              type: "image_url",
+              image_url: {
+                url: `data:${src.media_type ?? "image/png"};base64,${src.data}`,
+              },
+            });
+          } else if (src.type === "url" && src.url) {
+            parts.push({ type: "image_url", image_url: { url: src.url } });
+          }
+        } else if (b.type === "tool_result") {
+          // Preserve tool output so the model keeps its full context.
+          const resText =
+            typeof b.content === "string"
+              ? b.content
+              : Array.isArray(b.content)
+              ? (b.content as Array<{ text?: string }>)
+                  .map((x) => x.text ?? "")
+                  .join("\n")
+              : "";
+          if (resText) parts.push({ type: "text", text: resText });
+        }
+      }
+      if (parts.length) messages.push({ role: "user", content: parts });
+      else messages.push({ role: "user", content: "" });
     }
-    messages.push({ role, content });
   }
 
   const result: Record<string, unknown> = {
@@ -333,39 +421,104 @@ function anthropicToOpenAI(
   if (body.temperature != null) result.temperature = body.temperature;
   if (body.top_p != null) result.top_p = body.top_p;
   if (body.stop_sequences != null) result.stop = body.stop_sequences;
+  else if (body.stop != null) result.stop = body.stop;
+
+  // Forward tool definitions (Anthropic → OpenAI function schema).
+  if (Array.isArray(body.tools) && body.tools.length) {
+    result.tools = (body.tools as Array<Record<string, unknown>>)
+      .filter((t) => t && t.name)
+      .map((t) => ({
+        type: "function",
+        function: {
+          name: String(t.name),
+          description: typeof t.description === "string" ? t.description : "",
+          parameters: (t.input_schema ?? {}) as Record<string, unknown>,
+        },
+      }));
+  }
+
+  // Forward tool_choice (auto / any / tool:"name").
+  if (body.tool_choice) {
+    const tc = body.tool_choice as { type?: string; name?: string };
+    if (tc.type === "auto") result.tool_choice = "auto";
+    else if (tc.type === "any" || tc.type === "required")
+      result.tool_choice = "required";
+    else if (tc.type === "tool" && tc.name)
+      result.tool_choice = {
+        type: "function",
+        function: { name: tc.name },
+      };
+    else result.tool_choice = "auto";
+  }
 
   return result;
 }
 
 // ── Anthropic → Google Generative Language API ──────────────────────────────
 
-function anthropicToGoogle(
+export function anthropicToGoogle(
   body: Record<string, unknown>,
   _modelId: string
 ): Record<string, unknown> {
-  const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+  const contents: Array<{
+    role: string;
+    parts: Array<Record<string, unknown>>;
+  }> = [];
 
   const inMsgs = (body.messages ?? []) as Array<{
     role: string;
-    content: string | Array<{ type: string; text?: string }>;
+    content?: string | Array<Record<string, unknown>>;
   }>;
 
   for (const msg of inMsgs) {
     const role = msg.role === "assistant" ? "model" : "user";
-    let text: string;
-    if (typeof msg.content === "string") {
-      text = msg.content;
-    } else if (Array.isArray(msg.content)) {
-      text = msg.content
-        .filter((b) => b.type === "text")
-        .map((b) => b.text ?? "")
-        .join("\n");
+    const parts: Array<Record<string, unknown>> = [];
+    const blocks = Array.isArray(msg.content) ? msg.content : null;
+
+    if (!blocks) {
+      const text = String(msg.content ?? "");
+      if (text.trim()) parts.push({ text });
     } else {
-      text = String(msg.content ?? "");
+      for (const b of blocks) {
+        if (b.type === "text" && b.text) {
+          parts.push({ text: String(b.text) });
+        } else if (b.type === "image") {
+          const src = (b.source ?? {}) as {
+            type?: string;
+            media_type?: string;
+            data?: string;
+            url?: string;
+          };
+          if (src.type === "base64" && src.data) {
+            parts.push({
+              inlineData: {
+                mimeType: src.media_type ?? "image/png",
+                data: src.data,
+              },
+            });
+          } else if (src.type === "url" && src.url) {
+            parts.push({
+              inlineData: { mimeType: "image/jpeg", data: src.url },
+            });
+          }
+        } else if (b.type === "tool_result") {
+          const resText =
+            typeof b.content === "string"
+              ? b.content
+              : Array.isArray(b.content)
+              ? (b.content as Array<{ text?: string }>)
+                  .map((x) => x.text ?? "")
+                  .join("\n")
+              : "";
+          if (resText) parts.push({ text: resText });
+        }
+      }
     }
-    contents.push({ role, parts: [{ text }] });
+
+    if (parts.length) contents.push({ role, parts });
   }
 
+  // Google requires at least one user message.
   if (contents.length === 0) {
     contents.push({ role: "user", parts: [{ text: "Hello" }] });
   }
@@ -373,17 +526,9 @@ function anthropicToGoogle(
   const googleBody: Record<string, unknown> = { contents };
 
   // System instruction
-  const sys = body.system;
-  if (sys) {
-    const sysText =
-      typeof sys === "string"
-        ? sys
-        : Array.isArray(sys)
-        ? (sys as Array<{ text?: string }>).map((b) => b.text ?? "").join("\n")
-        : "";
-    if (sysText) {
-      googleBody.systemInstruction = { parts: [{ text: sysText }] };
-    }
+  const sysText = extractSystemText(body.system);
+  if (sysText) {
+    googleBody.systemInstruction = { parts: [{ text: sysText }] };
   }
 
   // Generation config
@@ -391,6 +536,9 @@ function anthropicToGoogle(
   if (body.max_tokens != null) generationConfig.maxOutputTokens = body.max_tokens;
   if (body.temperature != null) generationConfig.temperature = body.temperature;
   if (body.top_p != null) generationConfig.topP = body.top_p;
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) {
+    generationConfig.stopSequences = body.stop_sequences;
+  }
   if (Object.keys(generationConfig).length > 0) {
     googleBody.generationConfig = generationConfig;
   }
@@ -398,9 +546,305 @@ function anthropicToGoogle(
   return googleBody;
 }
 
+// ── Shared helpers for streaming translation ────────────────────────────────
+
+interface ParsedOpenAIEvent {
+  text: string;
+  finishReason: string | null;
+  toolCalls: Array<{
+    index: number;
+    id?: string;
+    name?: string;
+    arguments: string;
+  }>;
+}
+
+function streamingHeaders(): Record<string, string> {
+  return {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  };
+}
+
+function emptyAnthropicMessage(modelId: string): Record<string, unknown> {
+  return {
+    id: `msg_${Date.now()}`,
+    type: "message",
+    role: "assistant",
+    model: modelId,
+    content: [],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 0, output_tokens: 0 },
+  };
+}
+
+function anthropicStartEvents(msgId: string, modelId: string): string {
+  return (
+    `event: message_start\ndata: ${JSON.stringify({
+      type: "message_start",
+      message: {
+        id: msgId,
+        type: "message",
+        role: "assistant",
+        model: modelId,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    })}\n\n` +
+    `event: content_block_start\ndata: ${JSON.stringify({
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    })}\n\n`
+  );
+}
+
+function anthropicTextDelta(text: string): string {
+  return `event: content_block_delta\ndata: ${JSON.stringify({
+    type: "content_block_delta",
+    index: 0,
+    delta: { type: "text_delta", text },
+  })}\n\n`;
+}
+
+function anthropicToolStart(index: number, id: string, name: string): string {
+  return `event: content_block_start\ndata: ${JSON.stringify({
+    type: "content_block_start",
+    index,
+    content_block: { type: "tool_use", id, name, input: {} },
+  })}\n\n`;
+}
+
+function anthropicToolInputDelta(index: number, partialJson: string): string {
+  return `event: content_block_delta\ndata: ${JSON.stringify({
+    type: "content_block_delta",
+    index,
+    delta: { type: "input_json_delta", partial_json: partialJson },
+  })}\n\n`;
+}
+
+function anthropicBlockStop(index: number): string {
+  return `event: content_block_stop\ndata: ${JSON.stringify({
+    type: "content_block_stop",
+    index,
+  })}\n\n`;
+}
+
+function anthropicEndEvents(stopReason: string): string {
+  return (
+    `event: message_delta\ndata: ${JSON.stringify({
+      type: "message_delta",
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { output_tokens: 0 },
+    })}\n\n` +
+    `event: message_stop\ndata: ${JSON.stringify({
+      type: "message_stop",
+    })}\n\n`
+  );
+}
+
+function mapFinishReason(finish: string | null | undefined): string {
+  switch (finish) {
+    case "tool_calls":
+    case "function_call":
+      return "tool_use";
+    case "length":
+    case "MAX_TOKENS":
+      return "max_tokens";
+    case "content_filter":
+      return "refusal";
+    default:
+      return "end_turn";
+  }
+}
+
+/** Split a raw SSE buffer into complete events, keeping the partial tail. */
+function extractSSEEvents(buffer: string): { events: string[]; rest: string } {
+  const events: string[] = [];
+  let idx = 0;
+  for (;;) {
+    const sep = buffer.indexOf("\n\n", idx);
+    if (sep < 0) break;
+    events.push(buffer.slice(idx, sep));
+    idx = sep + 2;
+  }
+  return { events, rest: buffer.slice(idx) };
+}
+
+/** Split a Google stream buffer into complete JSON objects, string-aware
+ *  (so braces inside string values are not miscounted). */
+function extractJSONObjects(
+  buffer: string
+): { objects: string[]; rest: string } {
+  const objects: string[] = [];
+  let idx = 0;
+  while (idx < buffer.length) {
+    const start = buffer.indexOf("{", idx);
+    if (start < 0) break;
+    let braceCount = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < buffer.length; i++) {
+      const c = buffer[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') {
+        inString = true;
+      } else if (c === "{") {
+        braceCount++;
+      } else if (c === "}") {
+        braceCount--;
+        if (braceCount === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    objects.push(buffer.slice(start, end));
+    idx = end;
+  }
+  return { objects, rest: buffer.slice(idx) };
+}
+
+/** Parse a single OpenAI SSE event block (may contain event:/data: lines). */
+function parseOpenAIEvent(block: string): ParsedOpenAIEvent {
+  const dataLines = block.split("\n").filter((l) => l.startsWith("data:"));
+  const payload = dataLines.map((l) => l.slice(5).trim()).join("\n");
+  if (!payload || payload === "[DONE]") {
+    return { text: "", finishReason: null, toolCalls: [] };
+  }
+
+  try {
+    const chunk = JSON.parse(payload) as {
+      choices?: Array<{
+        delta?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+        finish_reason?: string | null;
+      }>;
+    };
+
+    const choice = chunk.choices?.[0];
+    if (!choice) return { text: "", finishReason: null, toolCalls: [] };
+
+    const delta = choice.delta;
+    const text =
+      (typeof delta?.content === "string" ? delta.content : "") ||
+      (typeof choice.message?.content === "string"
+        ? choice.message.content
+        : "");
+
+    const toolCalls: ParsedOpenAIEvent["toolCalls"] = [];
+    for (const tc of delta?.tool_calls ?? []) {
+      if (!tc) continue;
+      toolCalls.push({
+        index: tc.index ?? 0,
+        id: typeof tc.id === "string" ? tc.id : undefined,
+        name:
+          typeof tc.function?.name === "string"
+            ? tc.function.name
+            : undefined,
+        arguments:
+          typeof tc.function?.arguments === "string"
+            ? tc.function.arguments
+            : "",
+      });
+    }
+    // Non-streaming message shape (some providers return a full completion
+    // even inside a "streaming" request).
+    for (const [i, tc] of (choice.message?.tool_calls ?? []).entries()) {
+      toolCalls.push({
+        index: i,
+        id: tc.id,
+        name:
+          typeof tc.function?.name === "string" ? tc.function.name : undefined,
+        arguments:
+          typeof tc.function?.arguments === "string"
+            ? tc.function.arguments
+            : "",
+      });
+    }
+
+    return {
+      text,
+      finishReason: choice.finish_reason ?? null,
+      toolCalls,
+    };
+  } catch {
+    // Invalid JSON chunk — skip rather than fail the whole stream.
+    return { text: "", finishReason: null, toolCalls: [] };
+  }
+}
+
+/** Parse a full (non-streaming) OpenAI JSON completion object. */
+function parseRawJSONChunk(objStr: string): ParsedOpenAIEvent {
+  try {
+    const chunk = JSON.parse(objStr) as {
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+        finish_reason?: string | null;
+      }>;
+    };
+    const choice = chunk.choices?.[0];
+    if (!choice) return { text: "", finishReason: null, toolCalls: [] };
+    const toolCalls: ParsedOpenAIEvent["toolCalls"] = [];
+    for (const [i, tc] of (choice.message?.tool_calls ?? []).entries()) {
+      toolCalls.push({
+        index: i,
+        id: tc.id,
+        name:
+          typeof tc.function?.name === "string" ? tc.function.name : undefined,
+        arguments:
+          typeof tc.function?.arguments === "string"
+            ? tc.function.arguments
+            : "",
+      });
+    }
+    return {
+      text:
+        typeof choice.message?.content === "string"
+          ? choice.message.content
+          : "",
+      finishReason: choice.finish_reason ?? null,
+      toolCalls,
+    };
+  } catch {
+    return { text: "", finishReason: null, toolCalls: [] };
+  }
+}
+
 // ── Google response → Anthropic Messages format ─────────────────────────────
 
-async function translateGoogleResponseToAnthropic(
+export async function translateGoogleResponseToAnthropic(
   upstream: Response,
   wantsStream: boolean,
   modelId: string
@@ -447,7 +891,7 @@ async function translateGoogleResponseToAnthropic(
       role: "assistant",
       model: modelId,
       content: [{ type: "text", text }],
-      stop_reason: "end_turn",
+      stop_reason: mapFinishReason(candidate?.finishReason ?? "end_turn"),
       stop_sequence: null,
       usage: {
         input_tokens: googleResp.usageMetadata?.promptTokenCount ?? 0,
@@ -457,7 +901,7 @@ async function translateGoogleResponseToAnthropic(
   };
 }
 
-function translateGoogleStreamToAnthropic(
+export function translateGoogleStreamToAnthropic(
   upstream: Response,
   modelId: string
 ): CoreResponse {
@@ -466,16 +910,7 @@ function translateGoogleStreamToAnthropic(
     return {
       status: 200,
       headers: { "Content-Type": "application/json" },
-      jsonBody: {
-        id: `msg_${Date.now()}`,
-        type: "message",
-        role: "assistant",
-        model: modelId,
-        content: [{ type: "text", text: "" }],
-        stop_reason: "end_turn",
-        stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 },
-      },
+      jsonBody: emptyAnthropicMessage(modelId),
     };
   }
 
@@ -483,152 +918,101 @@ function translateGoogleStreamToAnthropic(
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+
   let buffer = "";
-  let streamDone = false;
+  let firstTokenLogged = false;
+  const startedAt = Date.now();
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const startEvents = [
-        `event: message_start\ndata: ${JSON.stringify({
-          type: "message_start",
-          message: {
-            id: msgId,
-            type: "message",
-            role: "assistant",
-            model: modelId,
-            content: [],
-            stop_reason: null,
-            stop_sequence: null,
-            usage: { input_tokens: 0, output_tokens: 0 },
-          },
-        })}\n\n`,
-        `event: content_block_start\ndata: ${JSON.stringify({
-          type: "content_block_start",
-          index: 0,
-          content_block: { type: "text", text: "" },
-        })}\n\n`,
-      ];
-      controller.enqueue(encoder.encode(startEvents.join("")));
-    },
+  (async () => {
+    try {
+      await writer.write(encoder.encode(anthropicStartEvents(msgId, modelId)));
 
-    async pull(controller) {
-      if (streamDone) {
-        controller.close();
-        return;
-      }
-
-      try {
+      while (true) {
         const { done, value } = await reader.read();
-        if (done) {
-          streamDone = true;
-          const endEvents = [
-            `event: content_block_stop\ndata: ${JSON.stringify({
-              type: "content_block_stop",
-              index: 0,
-            })}\n\n`,
-            `event: message_delta\ndata: ${JSON.stringify({
-              type: "message_delta",
-              delta: { stop_reason: "end_turn", stop_sequence: null },
-              usage: { output_tokens: 0 },
-            })}\n\n`,
-            `event: message_stop\ndata: ${JSON.stringify({
-              type: "message_stop",
-            })}\n\n`,
-          ];
-          controller.enqueue(encoder.encode(endEvents.join("")));
-          controller.close();
-          return;
-        }
-
+        if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        let searchFrom = 0;
-        while (searchFrom < buffer.length) {
-          const objStart = buffer.indexOf("{", searchFrom);
-          if (objStart < 0) break;
+        const { objects, rest } = extractJSONObjects(buffer);
+        buffer = rest;
 
-          let braceCount = 0;
-          let objEnd = -1;
-          for (let i = objStart; i < buffer.length; i++) {
-            if (buffer[i] === "{") braceCount++;
-            if (buffer[i] === "}") {
-              braceCount--;
-              if (braceCount === 0) {
-                objEnd = i + 1;
-                break;
-              }
-            }
-          }
-
-          if (objEnd < 0) break;
-
-          const jsonStr = buffer.slice(objStart, objEnd);
-          searchFrom = objEnd;
-
+        for (const objStr of objects) {
+          let obj: {
+            candidates?: Array<{
+              content?: { parts?: Array<{ text?: string }> };
+            }>;
+          };
           try {
-            const chunk = JSON.parse(jsonStr) as {
+            obj = JSON.parse(objStr) as typeof obj;
+          } catch {
+            continue; // skip malformed chunks
+          }
+          const text =
+            obj.candidates?.[0]?.content?.parts
+              ?.map((p) => p.text ?? "")
+              .join("") ?? "";
+          if (text) {
+            if (!firstTokenLogged) {
+              firstTokenLogged = true;
+              debug(`google first token after ${Date.now() - startedAt}ms`);
+            }
+            debug(`google chunk: ${JSON.stringify(text)}`);
+            await writer.write(encoder.encode(anthropicTextDelta(text)));
+          }
+        }
+      }
+
+      // Flush any remaining buffer.
+      if (buffer.trim()) {
+        const { objects } = extractJSONObjects(buffer);
+        for (const objStr of objects) {
+          try {
+            const obj = JSON.parse(objStr) as {
               candidates?: Array<{
                 content?: { parts?: Array<{ text?: string }> };
               }>;
             };
             const text =
-              chunk.candidates?.[0]?.content?.parts
+              obj.candidates?.[0]?.content?.parts
                 ?.map((p) => p.text ?? "")
                 .join("") ?? "";
-            if (text) {
-              const evt = `event: content_block_delta\ndata: ${JSON.stringify({
-                type: "content_block_delta",
-                index: 0,
-                delta: { type: "text_delta", text },
-              })}\n\n`;
-              controller.enqueue(encoder.encode(evt));
-            }
+            if (text)
+              await writer.write(encoder.encode(anthropicTextDelta(text)));
           } catch {
             // skip malformed chunks
           }
         }
-
-        if (searchFrom > 0) {
-          buffer = buffer.slice(searchFrom);
-        }
-      } catch {
-        streamDone = true;
-        try {
-          const endEvents = [
-            `event: content_block_stop\ndata: ${JSON.stringify({
-              type: "content_block_stop",
-              index: 0,
-            })}\n\n`,
-            `event: message_delta\ndata: ${JSON.stringify({
-              type: "message_delta",
-              delta: { stop_reason: "end_turn", stop_sequence: null },
-              usage: { output_tokens: 0 },
-            })}\n\n`,
-            `event: message_stop\ndata: ${JSON.stringify({
-              type: "message_stop",
-            })}\n\n`,
-          ];
-          controller.enqueue(encoder.encode(endEvents.join("")));
-        } catch {
-          /* controller already closed */
-        }
-        controller.close();
       }
-    },
-  });
+
+      await writer.write(encoder.encode(anthropicBlockStop(0)));
+      await writer.write(encoder.encode(anthropicEndEvents("end_turn")));
+      await writer.close();
+      debug(`google stream closed after ${Date.now() - startedAt}ms`);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[gateway] translateGoogleStreamToAnthropic error:", err);
+      try {
+        await reader.cancel();
+      } catch {
+        /* reader already closed */
+      }
+      try {
+        await writer.abort(err);
+      } catch {
+        /* writer already closed */
+      }
+    }
+  })();
 
   return {
     status: 200,
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    },
-    streamBody: stream,
+    headers: streamingHeaders(),
+    streamBody: readable,
   };
 }
 
-async function translateResponseToAnthropic(
+export async function translateResponseToAnthropic(
   upstream: Response,
   wantsStream: boolean,
   modelId: string
@@ -644,24 +1028,45 @@ async function translateResponseToAnthropic(
   // Non-streaming: read the full OpenAI response and convert.
   const openai = (await upstream.json()) as {
     choices?: Array<{
-      message?: { role?: string; content?: string };
+      message?: {
+        role?: string;
+        content?: string | null;
+        tool_calls?: Array<{
+          id?: string;
+          function?: { name?: string; arguments?: string };
+        }>;
+      };
       finish_reason?: string;
     }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
   };
 
   const choice = openai.choices?.[0];
+  const content: Array<Record<string, unknown>> = [];
   const text = choice?.message?.content ?? "";
-  const stopReason =
-    choice?.finish_reason === "length" ? "max_tokens" : "end_turn";
+  if (text) content.push({ type: "text", text });
+  for (const tc of choice?.message?.tool_calls ?? []) {
+    let input: unknown = {};
+    try {
+      input = JSON.parse(tc.function?.arguments ?? "{}");
+    } catch {
+      // malformed arguments → pass through as-is
+    }
+    content.push({
+      type: "tool_use",
+      id: tc.id ?? "",
+      name: tc.function?.name ?? "",
+      input,
+    });
+  }
 
   const anthropicBody = {
     id: `msg_${Date.now()}`,
     type: "message",
     role: "assistant",
     model: modelId,
-    content: [{ type: "text", text }],
-    stop_reason: stopReason,
+    content,
+    stop_reason: mapFinishReason(choice?.finish_reason),
     stop_sequence: null,
     usage: {
       input_tokens: openai.usage?.prompt_tokens ?? 0,
@@ -676,7 +1081,7 @@ async function translateResponseToAnthropic(
   };
 }
 
-function translateStreamToAnthropic(
+export function translateStreamToAnthropic(
   upstream: Response,
   modelId: string
 ): CoreResponse {
@@ -685,16 +1090,7 @@ function translateStreamToAnthropic(
     return {
       status: 200,
       headers: { "Content-Type": "application/json" },
-      jsonBody: {
-        id: `msg_${Date.now()}`,
-        type: "message",
-        role: "assistant",
-        model: modelId,
-        content: [{ type: "text", text: "" }],
-        stop_reason: "end_turn",
-        stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 },
-      },
+      jsonBody: emptyAnthropicMessage(modelId),
     };
   }
 
@@ -702,140 +1098,146 @@ function translateStreamToAnthropic(
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+
   let buffer = "";
-  let streamDone = false;
+  let firstTokenLogged = false;
+  let lastFinishReason: string | null = null;
+  const startedAt = Date.now();
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const startEvents = [
-        `event: message_start\ndata: ${JSON.stringify({
-          type: "message_start",
-          message: {
-            id: msgId,
-            type: "message",
-            role: "assistant",
-            model: modelId,
-            content: [],
-            stop_reason: null,
-            stop_sequence: null,
-            usage: { input_tokens: 0, output_tokens: 0 },
-          },
-        })}\n\n`,
-        `event: content_block_start\ndata: ${JSON.stringify({
-          type: "content_block_start",
-          index: 0,
-          content_block: { type: "text", text: "" },
-        })}\n\n`,
-      ];
-      controller.enqueue(encoder.encode(startEvents.join("")));
-    },
+  (async () => {
+    try {
+      await writer.write(encoder.encode(anthropicStartEvents(msgId, modelId)));
 
-    async pull(controller) {
-      if (streamDone) {
-        controller.close();
-        return;
-      }
+      // Accumulate OpenAI delta.tool_calls → Anthropic tool_use blocks.
+      // The text block is index 0; each tool_use block gets the next index.
+      const toolCalls = new Map<
+        number,
+        { id: string; name: string; blockIndex: number; started: boolean }
+      >();
+      let nextBlockIndex = 1;
 
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
-          streamDone = true;
-          // Flush any remaining buffer
-          if (buffer.trim()) {
-            processSSELines(buffer.split("\n"), controller, encoder);
+      const handleParsed = async (parsed: ParsedOpenAIEvent): Promise<void> => {
+        if (parsed.finishReason) lastFinishReason = parsed.finishReason;
+
+        if (parsed.text) {
+          if (!firstTokenLogged) {
+            firstTokenLogged = true;
+            debug(`first token after ${Date.now() - startedAt}ms`);
           }
-          const endEvents = [
-            `event: content_block_stop\ndata: ${JSON.stringify({
-              type: "content_block_stop",
-              index: 0,
-            })}\n\n`,
-            `event: message_delta\ndata: ${JSON.stringify({
-              type: "message_delta",
-              delta: { stop_reason: "end_turn", stop_sequence: null },
-              usage: { output_tokens: 0 },
-            })}\n\n`,
-            `event: message_stop\ndata: ${JSON.stringify({
-              type: "message_stop",
-            })}\n\n`,
-          ];
-          controller.enqueue(encoder.encode(endEvents.join("")));
-          controller.close();
-          return;
+          debug(`chunk: ${JSON.stringify(parsed.text)}`);
+          await writer.write(encoder.encode(anthropicTextDelta(parsed.text)));
         }
 
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        processSSELines(lines, controller, encoder);
-      } catch {
-        streamDone = true;
-        try {
-          const endEvents = [
-            `event: content_block_stop\ndata: ${JSON.stringify({
-              type: "content_block_stop",
-              index: 0,
-            })}\n\n`,
-            `event: message_delta\ndata: ${JSON.stringify({
-              type: "message_delta",
-              delta: { stop_reason: "end_turn", stop_sequence: null },
-              usage: { output_tokens: 0 },
-            })}\n\n`,
-            `event: message_stop\ndata: ${JSON.stringify({
-              type: "message_stop",
-            })}\n\n`,
-          ];
-          controller.enqueue(encoder.encode(endEvents.join("")));
-        } catch {
-          /* controller already closed */
+        for (const tc of parsed.toolCalls) {
+          let cur = toolCalls.get(tc.index);
+          if (!cur) {
+            cur = {
+              id: tc.id ?? `call_${msgId}_${tc.index}`,
+              name: tc.name ?? "",
+              blockIndex: nextBlockIndex++,
+              started: false,
+            };
+            toolCalls.set(tc.index, cur);
+          }
+          if (tc.id) cur.id = tc.id;
+          if (tc.name) cur.name = tc.name;
+          if (!cur.started && cur.name) {
+            cur.started = true;
+            debug(`tool_use start: ${cur.name}`);
+            await writer.write(
+              encoder.encode(anthropicToolStart(cur.blockIndex, cur.id, cur.name))
+            );
+          }
+          if (cur.started && tc.arguments) {
+            await writer.write(
+              encoder.encode(
+                anthropicToolInputDelta(cur.blockIndex, tc.arguments)
+              )
+            );
+          }
         }
-        controller.close();
+      };
+
+      const handleEvent = async (evt: string): Promise<void> => {
+        await handleParsed(parseOpenAIEvent(evt));
+      };
+
+      const handleRawJSON = async (objStr: string): Promise<void> => {
+        await handleParsed(parseRawJSONChunk(objStr));
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+        const { events, rest } = extractSSEEvents(buffer);
+        buffer = rest;
+        for (const evt of events) await handleEvent(evt);
+
+        // Some providers answer a "streaming" request with a single raw JSON
+        // completion (no SSE frames). Detect and translate it so we never
+        // return an empty response.
+        if (events.length === 0) {
+          const { objects, rest: rest2 } = extractJSONObjects(buffer);
+          if (objects.length) {
+            buffer = rest2;
+            for (const objStr of objects) await handleRawJSON(objStr);
+          }
+        }
       }
-    },
-  });
+
+      // Flush any remaining buffer (upstream closed without a trailing blank line).
+      if (buffer.trim()) {
+        const { events } = extractSSEEvents(buffer + "\n\n");
+        if (events.length) {
+          for (const evt of events) await handleEvent(evt);
+        } else {
+          const { objects } = extractJSONObjects(buffer);
+          for (const objStr of objects) await handleRawJSON(objStr);
+        }
+      }
+
+      // Close blocks in order: text block (0) then each tool-use block.
+      await writer.write(encoder.encode(anthropicBlockStop(0)));
+      for (const cur of toolCalls.values()) {
+        if (cur.started) {
+          await writer.write(encoder.encode(anthropicBlockStop(cur.blockIndex)));
+        }
+      }
+
+      await writer.write(
+        encoder.encode(anthropicEndEvents(mapFinishReason(lastFinishReason)))
+      );
+      await writer.close();
+      debug(
+        `stream closed after ${Date.now() - startedAt}ms (finish=${lastFinishReason})`
+      );
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[gateway] translateStreamToAnthropic error:", err);
+      try {
+        await reader.cancel();
+      } catch {
+        /* reader already closed */
+      }
+      try {
+        await writer.abort(err);
+      } catch {
+        /* writer already closed */
+      }
+    }
+  })();
 
   return {
     status: 200,
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    },
-    streamBody: stream,
+    headers: streamingHeaders(),
+    streamBody: readable,
   };
 }
 
-function processSSELines(
-  lines: string[],
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  encoder: InstanceType<typeof TextEncoder>
-): void {
-  for (const line of lines) {
-    if (!line.startsWith("data: ")) continue;
-    const payload = line.slice(6).trim();
-    if (payload === "[DONE]") continue;
-
-    try {
-      const chunk = JSON.parse(payload) as {
-        choices?: Array<{
-          delta?: { content?: string };
-          finish_reason?: string | null;
-        }>;
-      };
-      const delta = chunk.choices?.[0]?.delta?.content;
-      if (delta) {
-        const evt = `event: content_block_delta\ndata: ${JSON.stringify({
-          type: "content_block_delta",
-          index: 0,
-          delta: { type: "text_delta", text: delta },
-        })}\n\n`;
-        controller.enqueue(encoder.encode(evt));
-      }
-    } catch {
-      // skip malformed chunks
-    }
-  }
-}
 
 // Normalize a saved model id for the /v1/models listing so every Claude model
 // shows up as "aip/<bare-id>" regardless of how it was stored (bare, or with an
@@ -860,7 +1262,7 @@ function matchEndpoint(path: string): string | null {
   return null;
 }
 
-function relay(upstream: Response, _wantsStream: boolean): CoreResponse {
+function relay(upstream: Response, wantsStream: boolean): CoreResponse {
   const headers: Record<string, string> = {};
   upstream.headers.forEach((v, k) => {
     const lk = k.toLowerCase();
@@ -868,6 +1270,13 @@ function relay(upstream: Response, _wantsStream: boolean): CoreResponse {
     if (lk === "content-encoding" || lk === "content-length") return;
     headers[k] = v;
   });
+  if (upstream.body && wantsStream) {
+    // Guarantee SSE semantics so intermediary proxies/Nginx don't buffer and
+    // so the client detects stream end correctly.
+    if (!headers["Content-Type"]) headers["Content-Type"] = "text/event-stream";
+    headers["Cache-Control"] = headers["Cache-Control"] ?? "no-cache, no-transform";
+    headers["X-Accel-Buffering"] = "no";
+  }
   return {
     status: upstream.status,
     statusText: upstream.statusText,

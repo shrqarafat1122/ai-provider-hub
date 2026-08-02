@@ -63,13 +63,26 @@ export async function sendCoreResponse(
     // immediately even before the first upstream chunk arrives.
     if (typeof res.flushHeaders === "function") res.flushHeaders();
     const reader = core.streamBody.getReader();
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      res.write(Buffer.from(value));
+    try {
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!res.write(Buffer.from(value))) {
+          // Respect backpressure: wait for the socket to drain instead of
+          // buffering the whole upstream response in memory.
+          await onceDrained(res);
+        }
+      }
+      res.end();
+    } catch (err) {
+      // Client disconnected or the stream errored mid-flight. Stop pulling
+      // from the upstream so its connection is released too.
+      await reader.cancel(err).catch(() => {});
+      if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
+      }
     }
-    res.end();
     return;
   }
 
@@ -83,6 +96,33 @@ export async function sendCoreResponse(
 
   // No body (e.g. HEAD / empty upstream responses).
   res.end();
+}
+
+/** Resolve when the socket is ready for more data (or when it goes away). */
+function onceDrained(res: ServerResponse): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = (fn: () => void) => {
+      res.off("drain", onDrain);
+      res.off("error", onError);
+      res.off("close", onClose);
+      fn();
+    };
+    const onDrain = () => cleanup(resolve);
+    const onError = (err: Error) => cleanup(() => reject(err));
+    const onClose = () => cleanup(() => reject(new Error("Response closed")));
+
+    if (res.destroyed || res.writableEnded) {
+      reject(new Error("Response closed"));
+      return;
+    }
+    res.once("drain", onDrain);
+    res.once("error", onError);
+    res.once("close", onClose);
+    // The socket may have died between write() and listener setup above.
+    if (res.destroyed || res.writableEnded) {
+      cleanup(() => reject(new Error("Response closed")));
+    }
+  });
 }
 
 /** Write a 500 with the real error message so failures are debuggable in the
